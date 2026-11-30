@@ -84,22 +84,24 @@ interface EdgeEvent {
 
 /**
  * Button, key and annotation events thinned to `budget` without changing
- * what the gesture rules see: every Control and annotation event, and every
- * non-modifier key press during a Control hold (it makes a chord) with its
- * release, are kept; other key presses and clicks are dropped only as whole
- * down/up pairs.
+ * what the gesture rules see: every Control and annotation event is kept
+ * first, then every non-modifier key press during a Control hold (it makes a
+ * chord) with its release; other key presses and clicks are dropped only as
+ * whole down/up pairs. Chords never push out a Control or annotation event.
  */
 function thinEdges<T>(events: readonly T[], edges: number[], budget: number): number[] {
   if (edges.length <= budget) return edges;
   const at = (i: number) => events[i] as EdgeEvent;
   const time = (i: number) => (typeof at(i).time_ms === "number" ? (at(i).time_ms as number) : 0);
   const ordered = [...edges].sort((a, b) => time(a) - time(b) || a - b);
-  const kept: number[] = [];
+  // Control and annotation events: always kept while they alone fit.
+  const core: number[] = [];
+  // Chord presses with their releases, kept after core; and every other press
+  // with its release, dropped only as a whole.
+  const chords: number[][] = [];
   const units: number[][] = [];
   // Presses waiting for their release, oldest first, per key code or button:
-  // the index of the press's unit, or CHORD for a chord press, which is kept
-  // and whose release is kept with it.
-  const CHORD = -1;
+  // the index of the press's unit, or -(n + 1) for chord unit n.
   const openKeys = new Map<unknown, number[]>();
   const openButtons = new Map<unknown, number[]>();
   let held = 0;
@@ -107,38 +109,46 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
     const e = at(i);
     const code = e.key_code;
     if (e.kind === "annotation") {
-      kept.push(i);
+      core.push(i);
     } else if ((e.kind === "key_down" || e.kind === "key_up") && typeof code === "number" && CONTROL_KEYCODES.has(code)) {
-      kept.push(i);
+      core.push(i);
       held = e.kind === "key_down" ? held + 1 : 0;
     } else if (e.kind === "key_down" && held > 0 && typeof code === "number" && !isModifierKeycode(code)) {
-      kept.push(i);
       if (!openKeys.has(code)) openKeys.set(code, []);
       // A key has one outstanding press at a time: auto-repeat presses it
       // again without a release, and only one release follows. A second
       // entry would outlive that release and be shifted by a later press's
       // release instead, keeping that release while its press can be dropped.
       const pending = openKeys.get(code)!;
-      if (pending.length === 0) pending.push(CHORD);
+      if (pending.length === 0) {
+        chords.push([i]);
+        pending.push(-chords.length);
+      } else if (pending[0] < 0) chords[-pending[0] - 1].push(i);
+      else chords.push([i]);
     } else if (e.kind === "key_down" || e.kind === "down") {
       const open = e.kind === "key_down" ? openKeys : openButtons;
       const id = e.kind === "key_down" ? code : e.button;
-      const unit = [i];
-      units.push(unit);
+      units.push([i]);
       if (!open.has(id)) open.set(id, []);
       open.get(id)!.push(units.length - 1);
     } else {
       const open = e.kind === "key_up" ? openKeys : openButtons;
       const id = e.kind === "key_up" ? code : e.button;
-      const pending = open.get(id);
-      const unitIndex = pending?.shift();
-      if (unitIndex === CHORD) kept.push(i);
-      else if (unitIndex !== undefined) units[unitIndex].push(i);
-      else units.push([i]);
+      const unitIndex = open.get(id)?.shift();
+      if (unitIndex === undefined) units.push([i]);
+      else if (unitIndex < 0) chords[-unitIndex - 1].push(i);
+      else units[unitIndex].push(i);
     }
   }
-  if (kept.length >= budget) return evenly(kept, budget);
-  const room = budget - kept.length;
+  if (core.length >= budget) return evenly(core, budget);
+  const chordEvents = chords.reduce((n, u) => n + u.length, 0);
+  if (core.length + chordEvents > budget) return [...core, ...wholeUnits(chords, budget - core.length)];
+  const kept = [...core, ...chords.flat()];
+  return [...kept, ...wholeUnits(units, budget - kept.length)];
+}
+
+/** Units spread evenly over the recording, as many as fit in `room` events without splitting one. */
+function wholeUnits(units: number[][], room: number): number[] {
   const size = (list: number[][]) => list.reduce((n, u) => n + u.length, 0);
   let count = Math.min(units.length, room);
   let chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
@@ -146,7 +156,7 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
     count = Math.max(0, count - Math.ceil((size(chosen) - room) / 2));
     chosen = evenly(units.map((_u, k) => k), count).map((k) => units[k]);
   }
-  return [...kept, ...chosen.flat()];
+  return chosen.flat();
 }
 
 /**

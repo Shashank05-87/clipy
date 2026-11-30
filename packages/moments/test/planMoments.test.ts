@@ -827,3 +827,126 @@ describe("flare pointer coordinates", () => {
     expect(flare).toMatchObject({ timestamp_ms: 620, frame_at_ms: 2881, x: 0.6, y: 0.2 });
   });
 });
+
+describe("boundInteractions on random recordings", () => {
+  // Seeded, like chunking's "random silence layouts": a failure names the
+  // seed that replays it, and every run checks the same recordings.
+  const RUNS = 400;
+  const CONTROL = 59; // left Control
+  const SHIFT = 56; // a modifier: pressing it during a hold is not a chord
+  const EDGE_KINDS = new Set(["down", "up", "key_down", "key_up", "annotation"]);
+  type Ev = { id: number; kind: string; time_ms: number; key_code?: number; button?: number };
+
+  function seededRandom(seed: number): () => number {
+    let s = seed;
+    return () => (s = (s * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  }
+
+  /** Pointer moves, scrolls, pen marks, Control holds, two buttons and keys; every press is released. */
+  function recording(rnd: () => number, n: number): Ev[] {
+    const events: Ev[] = [];
+    const down = new Set<string>();
+    let t = 0;
+    for (let id = 0; id < n; id++) {
+      t += Math.floor(rnd() * 40);
+      const p = rnd();
+      const press = (kind: "down" | "key_down", slot: string, extra: Partial<Ev>) => {
+        const up = down.has(slot);
+        events.push({ id, kind: up ? (kind === "down" ? "up" : "key_up") : kind, time_ms: t, ...extra });
+        if (!down.delete(slot)) down.add(slot);
+      };
+      if (p < 0.4) events.push({ id, kind: "move", time_ms: t });
+      else if (p < 0.5) events.push({ id, kind: "scroll", time_ms: t });
+      else if (p < 0.55) events.push({ id, kind: "annotation", time_ms: t });
+      else if (p < 0.62) press("key_down", "control", { key_code: CONTROL });
+      else if (p < 0.8) {
+        const button = rnd() < 0.7 ? 0 : 1;
+        press("down", `button${button}`, { button });
+      } else {
+        const key = [0, 1, 2, SHIFT][Math.floor(rnd() * 4)];
+        press("key_down", `key${key}`, { key_code: key });
+      }
+    }
+    return events;
+  }
+
+  function* recordings(): Generator<{ seed: number; events: Ev[]; limit: number }> {
+    for (let seed = 1; seed <= RUNS; seed++) {
+      const rnd = seededRandom(seed);
+      const events = recording(rnd, 5 + Math.floor(rnd() * 116));
+      yield { seed, events, limit: 1 + Math.floor(rnd() * (events.length - 1)) };
+    }
+  }
+
+  const keptIds = (events: Ev[], limit: number) => new Set(boundInteractions(events, limit).map((e) => e.id));
+  const isControlOrAnnotation = (e: Ev) => e.kind === "annotation" || e.key_code === CONTROL;
+
+  it("returns input within the limit unchanged", () => {
+    for (const { seed, events } of recordings()) expect(boundInteractions(events, events.length), `seed ${seed}`).toBe(events);
+  });
+
+  it("never passes the limit and keeps the original order", () => {
+    for (const { seed, events, limit } of recordings()) {
+      const out = boundInteractions(events, limit).map((e) => e.id);
+      expect(out.length, `seed ${seed}`).toBeLessThanOrEqual(limit);
+      expect(out, `seed ${seed}`).toEqual([...new Set(out)].sort((a, b) => a - b));
+    }
+  });
+
+  it("keeps every Control key event and annotation when they alone fit, even with chords", () => {
+    let checked = 0;
+    for (const { seed, events, limit } of recordings()) {
+      const protectedEvents = events.filter(isControlOrAnnotation);
+      if (protectedEvents.length > limit) continue;
+      checked++;
+      const out = keptIds(events, limit);
+      for (const e of protectedEvents) expect(out.has(e.id), `seed ${seed}: ${e.kind} ${e.id} dropped`).toBe(true);
+    }
+    expect(checked).toBeGreaterThan(RUNS / 2);
+  });
+
+  it("fills the limit with edges first, then scrolls, then pointer moves", () => {
+    for (const { seed, events, limit } of recordings()) {
+      const out = keptIds(events, limit);
+      const all = (kind: (e: Ev) => boolean) => events.filter(kind).every((e) => out.has(e.id));
+      const edges = events.filter((e) => EDGE_KINDS.has(e.kind));
+      if (edges.length <= limit) {
+        expect(all((e) => EDGE_KINDS.has(e.kind)), `seed ${seed}: an edge was dropped with room left`).toBe(true);
+        expect(out.size, `seed ${seed}`).toBe(limit);
+      }
+      if (events.some((e) => e.kind === "move" && out.has(e.id))) {
+        expect(all((e) => e.kind === "scroll"), `seed ${seed}: a move was kept before a scroll`).toBe(true);
+      }
+    }
+  });
+
+  it("drops a click or key press only together with its release", () => {
+    for (const { seed, events, limit } of recordings()) {
+      if (events.filter(isControlOrAnnotation).length > limit) continue;
+      const out = keptIds(events, limit);
+      const open = new Map<string, number>();
+      for (const e of events) {
+        if (e.key_code === CONTROL || !["down", "up", "key_down", "key_up"].includes(e.kind)) continue;
+        const slot = `${e.button ?? "k"}${e.key_code ?? ""}`;
+        if (e.kind === "down" || e.kind === "key_down") open.set(slot, e.id);
+        else if (open.has(slot)) {
+          const press = open.get(slot)!;
+          open.delete(slot);
+          expect(out.has(press), `seed ${seed}: press ${press} and release ${e.id} split`).toBe(out.has(e.id));
+        }
+      }
+    }
+  });
+
+  it("keeps a Control release when chords alone would fill the limit", () => {
+    // Control down, two chord presses, Control up: limit 2 must keep the hold.
+    const events: Ev[] = [
+      { id: 0, kind: "key_down", key_code: CONTROL, time_ms: 0 },
+      { id: 1, kind: "key_down", key_code: 1, time_ms: 10 },
+      { id: 2, kind: "key_down", key_code: 2, time_ms: 20 },
+      { id: 3, kind: "key_up", key_code: CONTROL, time_ms: 30 },
+      { id: 4, kind: "move", time_ms: 40 },
+    ];
+    expect(boundInteractions(events, 2).map((e) => e.id)).toEqual([0, 3]);
+  });
+});
